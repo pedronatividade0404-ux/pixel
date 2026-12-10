@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Compre Robux com Pix. Entrega em até 24h ou em até 1h.">
+  <title>Comprar Robux com Pix</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Figtree:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <strong class="brand" id="brand">Pixel Store</strong>
+    <span class="safe">Nunca pedimos sua senha</span>
+  </header>
+
+  <main>
+    <section class="intro">
+      <h1>Robux no Pix, direto para sua conta.</h1>
+      <p>1.000 Robux por R$ 30,00. Entrega em até 24h, ou em até 1h com prioridade.</p>
+    </section>
+
+    <section class="panel" aria-live="polite">
+      <ol class="progress" id="progress">
+        <li>Conta</li><li>Quantidade</li><li>Entrega</li><li>Pix</li>
+      </ol>
+
+      <div class="step" data-step="user">
+        <form id="userForm">
+          <h2 tabindex="-1">Qual é seu usuário do Roblox?</h2>
+          <label for="username">Nome de usuário (não é o nome de exibição)</label>
+          <input id="username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="21" required>
+          <button class="primary">Buscar conta</button>
+        </form>
+      </div>
+
+      <div class="step" data-step="confirm" hidden>
+        <h2 tabindex="-1">Essa é a sua conta?</h2>
+        <figure class="account">
+          <img id="avatar" alt="" width="180" height="180">
+          <figcaption><strong id="displayName"></strong><span id="userName"></span></figcaption>
+        </figure>
+        <button class="primary" id="confirmYes" type="button">Sim, é minha conta</button>
+        <button class="link" data-go="user" type="button">Não, buscar outra</button>
+      </div>
+
+      <div class="step" data-step="amount" hidden>
+        <form id="amountForm">
+          <h2 tabindex="-1">Quantos Robux você quer?</h2>
+          <label for="quantity">Quantidade (mínimo 1.000)</label>
+          <input id="quantity" class="big" type="number" inputmode="numeric" step="1" value="1000" required>
+          <div class="chips" id="chips">
+            <button type="button" data-qty="1000">1.000</button>
+            <button type="button" data-qty="2000">2.000</button>
+            <button type="button" data-qty="5000">5.000</button>
+            <button type="button" data-qty="10000">10.000</button>
+          </div>
+          <div class="total"><span>Valor</span><output id="amountTotal"></output></div>
+          <button class="primary" id="amountNext">Continuar</button>
+          <button class="link" data-go="confirm" type="button">Voltar</button>
+        </form>
+      </div>
+
+      <div class="step" data-step="delivery" hidden>
+        <form id="payForm">
+          <h2 tabindex="-1">Como quer receber?</h2>
+          <fieldset class="options">
+            <legend class="sr">Tipo de entrega</legend>
+            <label><input type="radio" name="delivery" value="normal" checked>
+              <span><b>Padrão</b>Entrega em até 24h</span><em>Grátis</em></label>
+            <label><input type="radio" name="delivery" value="priority">
+              <span><b>Prioritária</b>Entrega em até 1h</span><em>+ R$ 10,00</em></label>
+          </fieldset>
+
+          <label for="payerName">Nome completo de quem vai pagar</label>
+          <input id="payerName" autocomplete="name" maxlength="100" required>
+          <label for="cpf">CPF de quem vai pagar</label>
+          <input id="cpf" inputmode="numeric" autocomplete="off" maxlength="14" placeholder="000.000.000-00" required>
+          <p class="hint">Exigido para gerar o Pix. Não guardamos seu CPF.</p>
+
+          <dl class="summary">
+            <div><dt>Conta</dt><dd id="sumUser"></dd></div>
+            <div><dt>Robux</dt><dd id="sumQty"></dd></div>
+            <div><dt>Prazo</dt><dd id="sumTime"></dd></div>
+          </dl>
+          <div class="total"><span>Total</span><output id="payTotal"></output></div>
+          <button class="primary" id="payButton">Gerar Pix</button>
+          <button class="link" data-go="amount" type="button">Voltar</button>
+        </form>
+      </div>
+
+      <div class="step" data-step="pix" hidden>
+        <h2 tabindex="-1">Pague com Pix</h2>
+        <div class="total"><span>Total</span><output id="pixTotal"></output></div>
+        <img id="qr" class="qr" alt="QR Code do Pix" width="220" height="220">
+        <label for="code">Pix copia e cola</label>
+        <textarea id="code" rows="3" readonly></textarea>
+        <button class="primary" id="copy" type="button">Copiar código Pix</button>
+        <p class="waiting" id="waiting">Aguardando o pagamento. A tela atualiza sozinha.</p>
+        <button class="link" data-go="delivery" type="button">Voltar sem pagar</button>
+      </div>
+
+      <div class="step done" data-step="done" hidden>
+        <div class="check" aria-hidden="true">✓</div>
+        <h2 tabindex="-1">Pagamento aprovado</h2>
+        <p id="doneText"></p>
+        <p class="hint">Guarde o número do pedido:</p>
+        <code id="orderCode"></code>
+      </div>
+
+      <p class="error" id="error" role="alert" hidden></p>
+    </section>
+  </main>
+
+  <footer>Loja independente, sem vínculo com a Roblox Corporation.</footer>
+  <script src="/app.js" defer></script>
+</body>
+</html>
