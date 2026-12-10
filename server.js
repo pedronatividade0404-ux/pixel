@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,12 +9,12 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 if (existsSync(join(ROOT, '.env'))) process.loadEnvFile(join(ROOT, '.env'));
 const env = process.env;
 
-for (const key of ['MISTICPAY_CLIENT_ID', 'MISTICPAY_CLIENT_SECRET', 'DISCORD_WEBHOOK_URL', 'WEBHOOK_TOKEN']) {
-  if (!env[key]) {
-    console.error(`Faltou preencher ${key} no arquivo .env`);
-    process.exit(1);
-  }
-}
+const REDIS_URL = env.KV_REST_API_URL || env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = env.KV_REST_API_TOKEN || env.UPSTASH_REDIS_REST_TOKEN;
+const missing = ['MISTICPAY_CLIENT_ID', 'MISTICPAY_CLIENT_SECRET', 'DISCORD_WEBHOOK_URL', 'WEBHOOK_TOKEN']
+  .filter((key) => !env[key]);
+if (!REDIS_URL || !REDIS_TOKEN) missing.push('KV_REST_API_URL e KV_REST_API_TOKEN (banco Upstash Redis)');
+if (missing.length) console.error('Variáveis que faltam:', missing.join(', '));
 
 /* ---------- Preços (em centavos, para não ter erro de arredondamento) ---------- */
 const PRICING = {
@@ -26,16 +26,6 @@ const PRICING = {
 const priceCents = (qty, priority) =>
   Math.round((qty * PRICING.per1000) / 1000) + (priority ? PRICING.priorityFee : 0);
 const brl = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-
-/* ---------- Pedidos salvos em arquivo ---------- */
-const DATA_DIR = env.DATA_DIR || join(ROOT, 'data');
-const DB_FILE = join(DATA_DIR, 'orders.json');
-mkdirSync(DATA_DIR, { recursive: true });
-const orders = existsSync(DB_FILE) ? JSON.parse(readFileSync(DB_FILE, 'utf8')) : {};
-function save() {
-  writeFileSync(DB_FILE + '.tmp', JSON.stringify(orders, null, 2));
-  renameSync(DB_FILE + '.tmp', DB_FILE);
-}
 
 /* ---------- Chamadas externas ---------- */
 class HttpError extends Error {
@@ -77,11 +67,24 @@ async function findRobloxUser(username) {
   return { id: user.id, name: user.name, displayName: user.displayName, avatar: await avatarUrl(user.id) };
 }
 
+/* ---------- Banco de dados (Upstash Redis) ----------
+   Na Vercel não dá para gravar arquivos, então os pedidos ficam no Redis. */
+async function redis(...command) {
+  const data = await requestJson(REDIS_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(command),
+  });
+  if (data.error) throw new Error('Redis: ' + data.error);
+  return data.result;
+}
+const DAY = 86400;
+const loadOrder = async (id) => JSON.parse((await redis('GET', `order:${id}`)) || 'null');
+const saveOrder = (order) => redis('SET', `order:${order.id}`, JSON.stringify(order), 'EX', 180 * DAY);
+
 /* ---------- Aviso no Discord ---------- */
-const notifying = new Set();
 async function notifyDiscord(order) {
-  if (order.notified || notifying.has(order.id)) return;
-  notifying.add(order.id);
+  if (order.notified) return;
   try {
     const avatar = await avatarUrl(order.robloxId).catch(() => null);
     await requestJson(env.DISCORD_WEBHOOK_URL, {
@@ -106,57 +109,62 @@ async function notifyDiscord(order) {
       }),
     });
     order.notified = true;
-    save();
+    await saveOrder(order);
+    await redis('SREM', 'pending', order.id);
   } catch (err) {
     console.error('Discord (tentarei de novo):', err.message);
-  } finally {
-    notifying.delete(order.id);
   }
 }
 
 /* ---------- Confirmação de pagamento ----------
    O pedido só vira "pago" depois de consultar a própria MisticPay.
-   Assim, ninguém consegue falsificar um aviso de pagamento. */
-const checking = new Set();
-async function confirmPayment(order) {
-  if (order.status !== 'pending' || checking.has(order.id) || Date.now() - order.checkedAt < 5000) return;
-  checking.add(order.id);
-  order.checkedAt = Date.now();
+   A trava no Redis impede duas execuções de avisar o Discord em dobro. */
+async function confirmPayment(id, force = false) {
+  const locked = await redis('SET', `lock:${id}`, '1', 'NX', 'EX', 60);
+  if (!locked) return loadOrder(id);
   try {
-    let result;
+    const order = await loadOrder(id);
+    if (order?.status === 'paid') await notifyDiscord(order);
+    if (order?.status !== 'pending' || (!force && Date.now() - order.checkedAt < 4000)) return order;
+
+    order.checkedAt = Date.now();
+    let state;
     try {
-      result = await misticpay('check', { transactionId: String(order.gatewayId) });
-    } catch {
-      result = await misticpay('check', { transactionId: order.id });
+      let result;
+      try {
+        result = await misticpay('check', { transactionId: String(order.gatewayId) });
+      } catch {
+        result = await misticpay('check', { transactionId: order.id });
+      }
+      state = result.transaction?.transactionState;
+    } catch (err) {
+      console.error('MisticPay (consulta):', err.message);
     }
-    const state = result.transaction?.transactionState;
     if (state === 'COMPLETO') {
       order.status = 'paid';
       order.paidAt = Date.now();
-      save();
-      await notifyDiscord(order);
     } else if (state === 'FALHA' || state === 'CANCELADO') {
       order.status = 'failed';
-      save();
+      await redis('SREM', 'pending', id);
     }
-  } catch (err) {
-    console.error('MisticPay (consulta):', err.message);
+    await saveOrder(order);
+    if (order.status === 'paid') await notifyDiscord(order);
+    return order;
   } finally {
-    checking.delete(order.id);
+    await redis('DEL', `lock:${id}`);
   }
 }
 
-// Confere pedidos mesmo se o cliente fechar a página ou o webhook falhar.
-setInterval(async () => {
-  for (const order of Object.values(orders)) {
-    const age = Date.now() - order.createdAt;
-    if (order.status === 'paid') await notifyDiscord(order);
-    else if (order.status === 'pending' && age < 48 * 3600e3) {
-      const wait = age < 3600e3 ? 20e3 : 10 * 60e3;
-      if (Date.now() - order.checkedAt >= wait) await confirmPayment(order);
-    }
+// Rede de segurança: confere todos os pedidos que ainda não foram avisados no Discord.
+async function reconcile() {
+  const ids = (await redis('SMEMBERS', 'pending')).slice(0, 25);
+  for (const id of ids) {
+    const order = await confirmPayment(id);
+    const abandoned = order?.status === 'pending' && Date.now() - order.createdAt > 2 * DAY * 1000;
+    if (!order || abandoned) await redis('SREM', 'pending', id);
   }
-}, 15000);
+  return { checked: ids.length };
+}
 
 /* ---------- Validações e limite de requisições ---------- */
 function validCpf(cpf) {
@@ -168,17 +176,14 @@ function validCpf(cpf) {
   });
 }
 
-const hits = new Map();
-function limit(req, bucket, max) {
-  const forwarded = env.TRUST_PROXY === 'true' && req.headers['x-forwarded-for'];
-  const ip = forwarded ? forwarded.split(',').at(-1).trim() : req.socket.remoteAddress;
-  const key = `${bucket}:${ip}`;
-  const now = Date.now();
-  const recent = (hits.get(key) || []).filter((t) => now - t < 10 * 60e3);
-  if (recent.length >= max) throw new HttpError(429, 'Muitas tentativas. Aguarde alguns minutos.');
-  hits.set(key, [...recent, now]);
+async function limit(req, bucket, max) {
+  // Na Vercel, o IP real do visitante vem neste cabeçalho.
+  const ip = (env.VERCEL && req.headers['x-real-ip']) || req.socket.remoteAddress;
+  const key = `limit:${bucket}:${ip}`;
+  const count = await redis('INCR', key);
+  if (count === 1) await redis('EXPIRE', key, 600);
+  if (count > max) throw new HttpError(429, 'Muitas tentativas. Aguarde alguns minutos.');
 }
-setInterval(() => hits.clear(), 3600e3);
 
 async function readBody(req) {
   let raw = '';
@@ -195,7 +200,7 @@ async function readBody(req) {
 
 /* ---------- Rotas da API ---------- */
 async function createOrder(req) {
-  limit(req, 'order', 8);
+  await limit(req, 'order', 8);
   const body = await readBody(req);
   const { userId, quantity, priority } = body;
   const payerName = String(body.name || '').trim().replace(/\s+/g, ' ');
@@ -212,7 +217,8 @@ async function createOrder(req) {
   const id = 'ped' + randomBytes(16).toString('hex');
   const total = priceCents(quantity, priority === true);
 
-  const publicUrl = (env.PUBLIC_URL || '').replace(/\/$/, '');
+  const vercelUrl = env.VERCEL_PROJECT_PRODUCTION_URL && `https://${env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  const publicUrl = (env.PUBLIC_URL || vercelUrl || '').replace(/\/$/, '');
   const charge = await misticpay('create', {
     amount: total / 100,
     payerName,
@@ -226,11 +232,12 @@ async function createOrder(req) {
   const data = charge.data;
   if (!data?.copyPaste) throw new Error('MisticPay não devolveu o código Pix.');
 
-  orders[id] = {
+  await saveOrder({
     id, gatewayId: data.transactionId ?? id, status: 'pending', robloxId: userId, robloxName: user.name,
     quantity, priority: priority === true, total, createdAt: Date.now(), checkedAt: Date.now(), notified: false,
-  };
-  save();
+  });
+  await redis('SET', `gateway:${data.transactionId ?? id}`, id, 'EX', 180 * DAY);
+  await redis('SADD', 'pending', id);
 
   let qrImage = data.qrcodeUrl || null;
   if (data.qrCodeBase64)
@@ -238,17 +245,23 @@ async function createOrder(req) {
   return { orderId: id, total, copyPaste: data.copyPaste, qrImage };
 }
 
-async function handleWebhook(req, url) {
+function checkToken(url) {
   const given = Buffer.from(url.searchParams.get('token') || '');
   const expected = Buffer.from(env.WEBHOOK_TOKEN);
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new HttpError(401, 'Não autorizado.');
+}
+
+async function handleWebhook(req, url) {
+  checkToken(url);
   const { transactionId, clientTransactionId } = await readBody(req);
-  const order = Object.values(orders).find(
-    (o) => String(o.gatewayId) === String(transactionId) || o.id === transactionId || o.id === clientTransactionId
-  );
-  if (order) {
-    order.checkedAt = 0;
-    await confirmPayment(order);
+  const id =
+    (await redis('GET', `gateway:${transactionId}`)) ||
+    [clientTransactionId, transactionId].find((value) => /^ped[0-9a-f]{32}$/.test(value));
+  if (id) {
+    const order = await confirmPayment(id, true);
+    // Responder com erro permite que o aviso seja reenviado.
+    if (order && (order.status === 'pending' || (order.status === 'paid' && !order.notified)))
+      throw new HttpError(503, 'Pagamento ainda não confirmado.');
   }
   return { ok: true };
 }
@@ -257,9 +270,10 @@ async function api(req, url) {
   const { pathname } = url;
   if (req.method === 'GET' && pathname === '/api/config')
     return { storeName: env.STORE_NAME || 'Pixel Store', ...PRICING };
+  if (missing.length) throw new HttpError(503, 'A loja ainda está sendo configurada. Volte em breve.');
 
   if (req.method === 'GET' && pathname === '/api/roblox') {
-    limit(req, 'user', 30);
+    await limit(req, 'user', 30);
     const username = (url.searchParams.get('username') || '').trim().replace(/^@/, '');
     if (!/^\w{3,20}$/.test(username)) throw new HttpError(400, 'O usuário tem de 3 a 20 letras, números ou _.');
     const user = await findRobloxUser(username);
@@ -271,21 +285,25 @@ async function api(req, url) {
 
   const match = pathname.match(/^\/api\/orders\/(ped[0-9a-f]{32})$/);
   if (req.method === 'GET' && match) {
-    const order = orders[match[1]];
+    const order = await confirmPayment(match[1]);
     if (!order) throw new HttpError(404, 'Pedido não encontrado.');
-    await confirmPayment(order);
     return { status: order.status };
   }
 
   if (req.method === 'POST' && pathname === '/api/webhooks/misticpay') return handleWebhook(req, url);
+  if (req.method === 'GET' && pathname === '/api/conferir') {
+    checkToken(url);
+    return reconcile();
+  }
   throw new HttpError(404, 'Não encontrado.');
 }
 
 /* ---------- Servidor ---------- */
+// Caminhos escritos por extenso para a Vercel incluir os arquivos no deploy.
 const FILES = {
-  '/': ['index.html', 'text/html'],
-  '/style.css': ['style.css', 'text/css'],
-  '/app.js': ['app.js', 'text/javascript'],
+  '/': [new URL('./public/index.html', import.meta.url), 'text/html'],
+  '/style.css': [new URL('./public/style.css', import.meta.url), 'text/css'],
+  '/app.js': [new URL('./public/app.js', import.meta.url), 'text/javascript'],
 };
 
 createServer(async (req, res) => {
@@ -302,7 +320,7 @@ createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) return send(200, 'application/json', JSON.stringify(await api(req, url)));
     const file = Object.hasOwn(FILES, url.pathname) && FILES[url.pathname];
     if (!file) return send(404, 'text/plain', 'Página não encontrada');
-    send(200, file[1], await readFile(join(ROOT, 'public', file[0])));
+    send(200, file[1], await readFile(file[0]));
   } catch (err) {
     if (!(err instanceof HttpError)) console.error(err.message);
     send(err.status || 502, 'application/json',
